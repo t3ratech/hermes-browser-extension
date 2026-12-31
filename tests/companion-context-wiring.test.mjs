@@ -52,7 +52,7 @@ test('a reference turn on a proven route uploads its envelope first, a full or c
   assert.match(fn, /if \(plan !== 'upload'\) return false/);
   assert.match(fn, /humanInput: ''/);
   assert.match(fn, /contextDelivery: CONTEXT_DELIVERY_MODES\.FULL/);
-  assert.match(fn, /browserControl: \{\}/);
+  assert.match(fn, /browserControl/);
   assert.match(fn, /contextHash,/);
   assert.match(fn, /uploadCompanionContext\(\{ fetchFn: \(path, init\) => apiFetch\(path, init\), sessionId, envelope \}\)/);
   // Fail-soft: it never throws into the turn, and a vanished route stops further attempts.
@@ -121,6 +121,7 @@ const TURN = () => ({
   scope: { mode: 'follow-active' },
   protocolSettings: { contextDepth: 'normal', includeTabs: false, includePageText: true, includeSelectedText: true, maxTabs: 12 },
   contextHash: 'a1b2c3d4e5f60789',
+  browserControl: { route: 'extension-controller', availability: 'available', state: 'ready', controller_id: 'ctl-1', tab_id: 1, lease_owned: true },
 });
 
 function stubs({ probe, identityKey = 'conn-1', status = 200, throwFetch = false, sessionId = 'sess-9' } = {}) {
@@ -167,6 +168,65 @@ test('with a proven route the helper uploads the same full envelope once, with t
   assert.equal(envelope.browser_context.delivery, 'full');
   assert.equal(envelope.source_receipt.context_hash, 'a1b2c3d4e5f60789');
   assert.equal(envelope.human_input.text, 'Attachment-only turn.', 'no user words ride the upload');
+  // The uploaded full envelope carries the current browser-control state so the
+  // companion does not see an empty/enforced-unavailable controller on a
+  // subsequent reference turn (issue #299).
+  assert.deepEqual(envelope.browser_control, {
+    route: 'extension-controller',
+    availability: 'available',
+    isolated_fallback: 'forbidden',
+    state: 'ready',
+    controller_id: 'ctl-1',
+    browser_profile_id: '',
+    tab_id: 1,
+    frame_id: 0,
+    document_generation: 1,
+    url: '',
+    lease_owned: true,
+  });
+});
+
+test('two consecutive controlled messages on the same lease both carry browser control', async () => {
+  // Issue #299: after the first reference turn, the companion must not adopt an
+  // unavailable state because the second turn still sends `browserControl: {}`.
+  const s = stubs({ probe: { identityKey: 'conn-1', result: readyProbe() } });
+  const helper = await loadUploadHelper(s);
+  assert.equal(await helper.run(TURN()), true);
+  const first = JSON.parse(s.calls[0].init.body);
+  assert.deepEqual(first.browser_control, {
+    route: 'extension-controller',
+    availability: 'available',
+    isolated_fallback: 'forbidden',
+    state: 'ready',
+    controller_id: 'ctl-1',
+    browser_profile_id: '',
+    tab_id: 1,
+    frame_id: 0,
+    document_generation: 1,
+    url: '',
+    lease_owned: true,
+  });
+
+  // Same lease, second controlled message — the control must still flow through
+  // untouched, not reset to an empty object.
+  s.calls.length = 0;
+  assert.equal(await helper.run({ ...TURN(), contextHash: 'b2c3d4e5f6078901' }), true);
+  const second = JSON.parse(s.calls[0].init.body);
+  assert.deepEqual(second.browser_control, {
+    route: 'extension-controller',
+    availability: 'available',
+    isolated_fallback: 'forbidden',
+    state: 'ready',
+    controller_id: 'ctl-1',
+    browser_profile_id: '',
+    tab_id: 1,
+    frame_id: 0,
+    document_generation: 1,
+    url: '',
+    lease_owned: true,
+  });
+  assert.notEqual(first.source_receipt.context_hash, second.source_receipt.context_hash, 'a new turn carries its own hash');
+  assert.equal(s.calls.length, 1, 'each controlled message uploads exactly once');
 });
 
 test('without a proof, for another connection, or without a session the helper sends nothing', async () => {
